@@ -95,8 +95,9 @@ issue was detected and fixed.
   display gets a menubar toggle "Keep <display> on RGB Full", showing the
   link's current mode. A marked display is checked at launch, after every
   display change, on wake and every 30 seconds; when its link is not SDR RGB
-  Full Range it is switched to 8-bit RGB Full at the same resolution and
-  refresh rate, and a notification says so. 10-bit RGB Full counts as
+  Full Range it is switched to 8-bit RGB Full (10-bit if the display offers
+  no 8-bit one) at the same resolution and refresh rate, and a notification
+  says so. A link whose current mode cannot be identified is left alone. 10-bit RGB Full counts as
   correct. A switch blanks the display for a moment, so it only happens when
   needed, and at most 3 times per display in 10 minutes. Marks are stored by
   hardware identity in `link-rules.json`. This uses the private

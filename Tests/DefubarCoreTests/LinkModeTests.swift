@@ -85,9 +85,9 @@ final class LinkDecisionTests: XCTestCase {
                                            policy: .rgbFull), .noSuitableMode)
     }
 
-    func testUnknownCurrentElementStillSwitches() {
+    func testUnknownCurrentElementIsNeverSwitchedBlindly() {
         XCTAssertEqual(LinkDecision.decide(current: nil, supported: [rgbFull8], policy: .rgbFull),
-                       .switchTo(rgbFull8))
+                       .unknownCurrent)
     }
 }
 
@@ -146,7 +146,11 @@ private final class FakeLinkSystem: DisplayLinkSystem {
     var current: UInt32
     var supported: [LinkColorElement]
     var refusals = 0
+    var timing: UInt32 = 132
     var sets: [UInt32] = []
+    var timings: [UInt32] = []
+    /// Runs after each set, to change the display behind the enforcer's back.
+    var afterSet: (FakeLinkSystem) -> Void = { _ in }
 
     init(current: UInt32, supported: [LinkColorElement]) {
         self.current = current
@@ -154,16 +158,18 @@ private final class FakeLinkSystem: DisplayLinkSystem {
     }
 
     func state(forMatchKey key: String) -> LinkState? {
-        present ? LinkState(currentID: current, timingID: 132, supported: supported) : nil
+        present ? LinkState(currentID: current, timingID: timing, supported: supported) : nil
     }
 
     func setColor(_ id: UInt32, timing: UInt32, forMatchKey key: String) -> Bool {
         sets.append(id)
+        timings.append(timing)
         if refusals > 0 {
             refusals -= 1
         } else {
             current = id
         }
+        afterSet(self)
         return true
     }
 }
@@ -177,11 +183,11 @@ final class LinkEnforcerTests: XCTestCase {
 
     func testSwitchesAndVerifies() {
         let system = FakeLinkSystem(current: 156, supported: [ycbcr8, rgbFull8])
-        var announced = false
+        var asked = 0
         let outcome = enforcer(system).enforce(matchKey: "k", policy: .rgbFull,
-                                               willSwitch: { announced = true })
+                                               mayAttempt: { asked += 1; return true })
         XCTAssertEqual(outcome, .changed(from: ycbcr8, to: rgbFull8))
-        XCTAssertTrue(announced)
+        XCTAssertEqual(asked, 1)
         XCTAssertEqual(system.sets, [153])
         XCTAssertEqual(waits, [3])
     }
@@ -203,6 +209,43 @@ final class LinkEnforcerTests: XCTestCase {
         XCTAssertEqual(system.sets.count, 2)
     }
 
+    func testEveryAttemptIsAskedForSeparately() {
+        let system = FakeLinkSystem(current: 156, supported: [ycbcr8, rgbFull8])
+        system.refusals = 5
+        var answers = [true, false]
+        let outcome = enforcer(system).enforce(matchKey: "k", policy: .rgbFull,
+                                               mayAttempt: { answers.removeFirst() })
+        XCTAssertEqual(outcome, .failed(current: ycbcr8, wanted: rgbFull8))
+        XCTAssertEqual(system.sets.count, 1, "the declined retry must not switch")
+    }
+
+    func testDeclinedFirstAttemptSwitchesNothing() {
+        let system = FakeLinkSystem(current: 156, supported: [ycbcr8, rgbFull8])
+        XCTAssertEqual(enforcer(system).enforce(matchKey: "k", policy: .rgbFull,
+                                                mayAttempt: { false }),
+                       .skipped(current: ycbcr8))
+        XCTAssertTrue(system.sets.isEmpty)
+        XCTAssertTrue(waits.isEmpty)
+    }
+
+    func testRetryUsesTheTimingReadAfterTheFirstAttempt() {
+        // The user changes the refresh rate while the first attempt is being
+        // verified; the retry must not send the old timing back.
+        let system = FakeLinkSystem(current: 156, supported: [ycbcr8, rgbFull8])
+        system.refusals = 1
+        system.afterSet = { fake in fake.timing = 140 }
+        _ = enforcer(system).enforce(matchKey: "k", policy: .rgbFull)
+        XCTAssertEqual(system.timings, [132, 140])
+    }
+
+    func testDisplayGoneDuringVerificationStops() {
+        let system = FakeLinkSystem(current: 156, supported: [ycbcr8, rgbFull8])
+        system.refusals = 1
+        system.afterSet = { fake in fake.present = false }
+        XCTAssertEqual(enforcer(system).enforce(matchKey: "k", policy: .rgbFull), .unreadable)
+        XCTAssertEqual(system.sets.count, 1)
+    }
+
     func testCorrectLinkIsNeverTouched() {
         let system = FakeLinkSystem(current: 153, supported: [ycbcr8, rgbFull8])
         XCTAssertEqual(enforcer(system).enforce(matchKey: "k", policy: .rgbFull),
@@ -218,5 +261,23 @@ final class LinkEnforcerTests: XCTestCase {
         system.present = false
         XCTAssertEqual(enforcer(system).enforce(matchKey: "k", policy: .rgbFull), .unreadable)
         XCTAssertTrue(system.sets.isEmpty)
+    }
+}
+
+final class LinkRuleStoreReadOnlyTests: XCTestCase {
+    func testReadOnlyStoreLeavesACorruptFileAndItsBackupAlone() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("defubar-link-ro-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("link-rules.json")
+        let backup = URL(fileURLWithPath: url.path + ".corrupt")
+        try Data("not json".utf8).write(to: url)
+        try Data("older backup".utf8).write(to: backup)
+        let store = LinkRuleStore(url: url, readOnly: true)
+        XCTAssertTrue(store.recoveredFromCorruption)
+        store.setPolicy(.rgbFull, forMatchKey: "e-1-s1")
+        XCTAssertEqual(try Data(contentsOf: url), Data("not json".utf8))
+        XCTAssertEqual(try Data(contentsOf: backup), Data("older backup".utf8))
     }
 }

@@ -121,10 +121,14 @@ public enum LinkDecision: Equatable {
     case alreadyCorrect
     case switchTo(LinkColorElement)
     case noSuitableMode
+    /// The current mode is not among the offered ones, so it cannot be
+    /// known to be wrong; switching anyway would blank the display blindly.
+    case unknownCurrent
 
     public static func decide(current: LinkColorElement?, supported: [LinkColorElement],
                               policy: LinkPolicy) -> LinkDecision {
-        if let current, policy.isSatisfied(by: current) { return .alreadyCorrect }
+        guard let current else { return .unknownCurrent }
+        if policy.isSatisfied(by: current) { return .alreadyCorrect }
         guard let target = policy.target(in: supported) else { return .noSuitableMode }
         return .switchTo(target)
     }
@@ -185,11 +189,15 @@ public enum LinkOutcome: Equatable {
     case changed(from: LinkColorElement?, to: LinkColorElement)
     case failed(current: LinkColorElement?, wanted: LinkColorElement)
     case noSuitableMode(current: LinkColorElement?)
+    /// Wrong, but the caller declined the switch (see `mayAttempt`).
+    case skipped(current: LinkColorElement?)
     case unreadable
 }
 
 /// Brings one display's link in line with its policy: Read, switch only when
 /// wrong (a switch blanks the display for a moment), verify, retry once.
+/// Every attempt decides afresh from what the display reports right then, so
+/// a retry never sends a timing or mode that has gone stale meanwhile.
 /// Blocking; run it off the main queue.
 public final class LinkEnforcer {
     /// How long to wait before verifying each attempt.
@@ -204,30 +212,43 @@ public final class LinkEnforcer {
         self.wait = wait
     }
 
-    /// - Parameter willSwitch: Called once before the first switch, so the
-    ///   caller can mark the coming display events as its own.
+    /// - Parameter mayAttempt: Asked right before every switch. Returning
+    ///   false stops without switching (the rule was removed, handling was
+    ///   paused or the switch budget is spent); returning true commits to the
+    ///   attempt, so the caller charges it and marks its display events.
     public func enforce(matchKey: String, policy: LinkPolicy,
-                        willSwitch: () -> Void = {}) -> LinkOutcome {
-        guard let state = system.state(forMatchKey: matchKey) else { return .unreadable }
+                        mayAttempt: () -> Bool = { true }) -> LinkOutcome {
+        guard var state = system.state(forMatchKey: matchKey) else { return .unreadable }
         let before = state.current
-        switch LinkDecision.decide(current: before, supported: state.supported, policy: policy) {
-        case .alreadyCorrect:
-            return before.map { .alreadyCorrect($0) } ?? .unreadable
-        case .noSuitableMode:
-            return .noSuitableMode(current: before)
-        case .switchTo(let target):
-            willSwitch()
-            var now = before
-            for delay in Self.verifyDelays {
+        var lastTarget: LinkColorElement?
+        for (attempt, delay) in Self.verifyDelays.enumerated() {
+            switch LinkDecision.decide(current: state.current, supported: state.supported,
+                                       policy: policy) {
+            case .alreadyCorrect:
+                guard let now = state.current else { return .unreadable }
+                return attempt == 0 ? .alreadyCorrect(now) : .changed(from: before, to: now)
+            case .noSuitableMode:
+                return .noSuitableMode(current: state.current)
+            case .unknownCurrent:
+                return .unreadable
+            case .switchTo(let target):
+                guard mayAttempt() else {
+                    return attempt == 0 ? .skipped(current: state.current)
+                                        : .failed(current: state.current, wanted: target)
+                }
+                lastTarget = target
                 _ = system.setColor(target.id, timing: state.timingID, forMatchKey: matchKey)
                 wait(delay)
-                now = system.state(forMatchKey: matchKey)?.current
-                if let now, policy.isSatisfied(by: now) {
-                    return .changed(from: before, to: now)
-                }
+                guard let fresh = system.state(forMatchKey: matchKey) else { return .unreadable }
+                state = fresh
             }
-            return .failed(current: now, wanted: target)
         }
+        if let now = state.current, policy.isSatisfied(by: now) {
+            return .changed(from: before, to: now)
+        }
+        // Every pass that did not return switched, so a target was chosen.
+        guard let wanted = lastTarget else { return .unreadable }
+        return .failed(current: state.current, wanted: wanted)
     }
 }
 
@@ -241,6 +262,7 @@ public final class LinkRuleStore {
 
     public private(set) var recoveredFromCorruption = false
     private let url: URL
+    private let readOnly: Bool
     private var file: RuleFile
 
     public static var defaultURL: URL {
@@ -248,17 +270,22 @@ public final class LinkRuleStore {
             .appendingPathComponent("hdmi-defubar/link-rules.json")
     }
 
-    public init(url: URL) {
+    /// - Parameter readOnly: Suppresses every write, including moving a
+    ///   corrupt file aside, so inspection cannot change the store.
+    public init(url: URL, readOnly: Bool = false) {
         self.url = url
+        self.readOnly = readOnly
         if let data = try? Data(contentsOf: url) {
             if let decoded = try? JSONDecoder().decode(RuleFile.self, from: data) {
                 file = decoded
             } else {
                 file = RuleFile()
                 recoveredFromCorruption = true
-                let aside = URL(fileURLWithPath: url.path + ".corrupt")
-                try? FileManager.default.removeItem(at: aside)
-                try? FileManager.default.moveItem(at: url, to: aside)
+                if !readOnly {
+                    let aside = URL(fileURLWithPath: url.path + ".corrupt")
+                    try? FileManager.default.removeItem(at: aside)
+                    try? FileManager.default.moveItem(at: url, to: aside)
+                }
             }
         } else {
             file = RuleFile()
@@ -279,6 +306,7 @@ public final class LinkRuleStore {
     }
 
     private func persist() {
+        guard !readOnly else { return }
         do {
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

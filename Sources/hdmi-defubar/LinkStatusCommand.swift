@@ -11,7 +11,9 @@ enum LinkStatusCommand {
             print("Link color control is unavailable on this macOS.")
             return
         }
-        let rules = LinkRuleStore(url: LinkRuleStore.defaultURL)
+        // Read-only: Inspecting must not move a corrupt file aside behind
+        // the running app's back.
+        let rules = LinkRuleStore(url: LinkRuleStore.defaultURL, readOnly: true)
         for display in CGDisplaySystem().currentSnapshot() where !display.fingerprint.isBuiltin {
             let key = display.fingerprint.matchKey
             let policy = rules.policy(forMatchKey: key).map { "kept on \($0.title)" } ?? "not kept"

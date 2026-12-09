@@ -93,9 +93,8 @@ private struct ConnectedSetCard: View {
     let coordinator: Coordinator
     let summary: Coordinator.LayoutSummary
 
-    /// The variant windows are captured for and restored to. The store keeps
-    /// it in step with the live resolutions whenever the displays settle.
-    private var current: Coordinator.VariantSummary? { summary.activeVariant }
+    /// The variant matching the resolutions the displays are at right now.
+    private var current: Coordinator.VariantSummary? { summary.liveVariant }
 
     private var alternatives: [Coordinator.VariantSummary] {
         summary.variants.filter { $0.id != current?.id }
@@ -109,17 +108,24 @@ private struct ConnectedSetCard: View {
                 Text(current.map { "\(summary.label) at \($0.label)" } ?? summary.label)
                     .foregroundStyle(.secondary)
             }
+            if current == nil {
+                Text("The displays are at resolutions that have not been saved yet. Their history appears once the layout has been learned, a few seconds after the last change.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             if let current {
                 if current.history.isEmpty {
                     Text("No earlier arrangements yet. One is kept every 15 minutes, before each display change and before each restore.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Restore puts the windows back as they were then. What is on screen is kept first, so a restore can be undone from this list.")
+                    Text(summary.canRestoreHistory
+                         ? "Restore puts the windows back as they were then. What is on screen is kept first, so a restore can be undone from this list."
+                         : "This resolution is being learned again; Restore becomes available a few seconds after the last change, or once automatic handling is resumed.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     HistoryList(coordinator: coordinator, summary: summary, variant: current,
-                                canRestore: true)
+                                canRestore: summary.canRestoreHistory)
                 }
             }
 

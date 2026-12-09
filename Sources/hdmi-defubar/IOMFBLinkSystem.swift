@@ -38,10 +38,17 @@ final class IOMFBLinkSystem: DisplayLinkSystem {
     }
 
     /// An open framebuffer and the service it belongs to, which is kept
-    /// retained while the framebuffer is in use.
+    /// retained while the framebuffer is in use. The framebuffer is a
+    /// CoreFoundation object (type "IOMobileFramebuffer") returned retained
+    /// by IOMobileFramebufferOpen; releasing it closes its IOKit connection.
     private struct Handle {
         let service: io_service_t
         let framebuffer: UnsafeMutableRawPointer
+
+        func close() {
+            Unmanaged<CFTypeRef>.fromOpaque(framebuffer).release()
+            IOObjectRelease(service)
+        }
     }
 
     private let api: API?
@@ -55,6 +62,10 @@ final class IOMFBLinkSystem: DisplayLinkSystem {
         if api == nil {
             log.error("IOMobileFramebuffer digital-out-mode API not found; link color control off")
         }
+    }
+
+    deinit {
+        handles.values.forEach { $0.close() }
     }
 
     var isAvailable: Bool { api != nil }
@@ -130,10 +141,10 @@ final class IOMFBLinkSystem: DisplayLinkSystem {
                 IOObjectRelease(service)
             }
         }
-        // Services of unplugged displays: Their framebuffer objects are gone
-        // with them; only the service references are released here.
+        // Unplugged displays: Their registry entries are gone, so close
+        // what was opened for them.
         for (entryID, handle) in handles where !live.contains(entryID) {
-            IOObjectRelease(handle.service)
+            handle.close()
             handles.removeValue(forKey: entryID)
         }
         return found
