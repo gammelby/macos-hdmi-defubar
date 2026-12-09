@@ -215,7 +215,8 @@ final class LinkEnforcerTests: XCTestCase {
         var answers = [true, false]
         let outcome = enforcer(system).enforce(matchKey: "k", policy: .rgbFull,
                                                mayAttempt: { answers.removeFirst() })
-        XCTAssertEqual(outcome, .failed(current: ycbcr8, wanted: rgbFull8))
+        XCTAssertEqual(outcome, .skipped(current: ycbcr8),
+                       "a declined retry is a skip, so unmarking is not reported as a failure")
         XCTAssertEqual(system.sets.count, 1, "the declined retry must not switch")
     }
 
@@ -236,6 +237,14 @@ final class LinkEnforcerTests: XCTestCase {
         system.afterSet = { fake in fake.timing = 140 }
         _ = enforcer(system).enforce(matchKey: "k", policy: .rgbFull)
         XCTAssertEqual(system.timings, [132, 140])
+    }
+
+    func testTimingChangedDuringTheGoAheadIsUsed() {
+        let system = FakeLinkSystem(current: 156, supported: [ycbcr8, rgbFull8])
+        let outcome = enforcer(system).enforce(matchKey: "k", policy: .rgbFull,
+                                               mayAttempt: { system.timing = 150; return true })
+        XCTAssertEqual(outcome, .changed(from: ycbcr8, to: rgbFull8))
+        XCTAssertEqual(system.timings, [150])
     }
 
     func testDisplayGoneDuringVerificationStops() {

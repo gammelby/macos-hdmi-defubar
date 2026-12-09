@@ -53,7 +53,13 @@ final class Coordinator: ObservableObject {
         var body: String
     }
 
-    @Published var isPaused = false
+    @Published var isPaused = false {
+        didSet {
+            // Changes made while paused were never looked at; look now, so
+            // the current resolution gets learned and links get checked.
+            if oldValue && !isPaused { displaysSettled(sawAddOrRemove: false) }
+        }
+    }
     @Published var statusLines: [String] = []
     @Published var lastAction = "none yet"
     @Published var hasSavedLayoutForCurrentSet = false
@@ -468,7 +474,9 @@ final class Coordinator: ObservableObject {
         let snapshot = system.currentSnapshot()
         let setKey = DisplayFingerprint.setKey(for: snapshot.map(\.fingerprint))
         let saved = store.activeLayout(forSetKey: setKey)
-        let linkCaused = Date() < linkSwitchUntil && setKey == lastSettledSetKey
+        // A color switch keeps every display connected; a settle that saw a
+        // display come or go, or changed the set, is a real change.
+        let linkCaused = Date() < linkSwitchUntil && setKey == lastSettledSetKey && !sawAddOrRemove
         let selfCaused = Date() < selfCausedUntil || linkCaused
         lastSettledSetKey = setKey
         // Unknown set containing externals: borrow each display's known mode
@@ -626,7 +634,7 @@ final class Coordinator: ObservableObject {
     private func captureWindowsIfStable() {
         guard windowRestoreEnabled, !isPaused, windowSystem.isPermitted else { return }
         let now = Date()
-        guard captureGate.allows(at: now), now >= selfCausedUntil else {
+        guard captureGate.allows(at: now), now >= selfCausedUntil, now >= linkSwitchUntil else {
             log.notice("capture skipped: displays changed recently")
             return
         }

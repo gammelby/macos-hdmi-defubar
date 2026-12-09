@@ -231,13 +231,21 @@ public final class LinkEnforcer {
                 return .noSuitableMode(current: state.current)
             case .unknownCurrent:
                 return .unreadable
-            case .switchTo(let target):
-                guard mayAttempt() else {
-                    return attempt == 0 ? .skipped(current: state.current)
-                                        : .failed(current: state.current, wanted: target)
+            case .switchTo:
+                // Declined at any attempt is a skip, not a failure: The mark
+                // was removed, handling paused or the budget spent.
+                guard mayAttempt() else { return .skipped(current: state.current) }
+                // The go-ahead can take a moment; decide once more from what
+                // the display reports right before the write, so a timing the
+                // user changed meanwhile is not sent back.
+                guard let latest = system.state(forMatchKey: matchKey) else { return .unreadable }
+                guard case .switchTo(let target) = LinkDecision.decide(
+                    current: latest.current, supported: latest.supported, policy: policy) else {
+                    state = latest
+                    continue
                 }
                 lastTarget = target
-                _ = system.setColor(target.id, timing: state.timingID, forMatchKey: matchKey)
+                _ = system.setColor(target.id, timing: latest.timingID, forMatchKey: matchKey)
                 wait(delay)
                 guard let fresh = system.state(forMatchKey: matchKey) else { return .unreadable }
                 state = fresh
