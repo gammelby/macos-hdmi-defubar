@@ -147,11 +147,37 @@ final class Coordinator: ObservableObject {
     /// Prompts for the Accessibility permission and opens the pane, since the
     /// prompt alone is easy to miss and cannot be re-shown.
     func requestWindowPermission() {
+        if !windowSystem.isPermitted {
+            clearStaleAccessibilityEntry()
+        }
         windowSystem.requestPermission()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
         refreshWindowPermission()
+    }
+
+    /// Removes this app's own entry from the Accessibility list.
+    ///
+    /// The entry names the code signature that was approved. After a rebuild
+    /// or re-signing it no longer matches: The switch can be on while the app
+    /// is refused, and macOS shows no prompt while the entry exists. Removing
+    /// it lets the prompt appear and the new entry match this build. Only
+    /// called while the app is not trusted, so a working grant is never lost.
+    private func clearStaleAccessibilityEntry() {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        process.arguments = ["reset", "Accessibility", bundleID]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            log.notice("cleared Accessibility entry: tccutil exit \(process.terminationStatus)")
+        } catch {
+            log.error("could not run tccutil: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     // MARK: - Event handling
