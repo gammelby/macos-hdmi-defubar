@@ -84,3 +84,22 @@ Prerequisites: at least one external monitor, the app built and running
     restore" entry, each listing windows per display.
 24. Press Restore on an older entry: The windows go back to it and a new "before
     restore" entry appears at the top. Press Restore on that entry to undo.
+
+## Color signal
+
+Needs an external display that macOS sometimes puts on YCbCr (the Odyssey
+G70B). `swift run hdmi-defubar --link-status` reads the link at any time.
+
+25. With the display on `8-bit YCbCr 4:4:4 Limited`, switch on "Keep
+    <display> on RGB Full" in the menubar. Within about 5 seconds the display
+    blanks briefly, `--link-status` reports `8-bit RGB Full`, one "Sharp text
+    restored" notification appears and no layout or window is restored.
+26. Quit and relaunch the app. The log shows "already on 8-bit RGB Full"; no
+    blank, no notification.
+27. Replug the HDMI cable, then sleep the Mac for a minute and wake it. Each
+    time the link ends on RGB Full without any action, with a notification
+    only if macOS had reverted it.
+28. Revert the link without a display event, for example with
+    `~/git/best-display/g70b-rgbd set 156`. Within 40 seconds the 30-second
+    check switches it back.
+29. Switch the toggle off and replug: The link is left as macOS picks it.

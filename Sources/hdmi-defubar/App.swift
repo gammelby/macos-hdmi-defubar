@@ -19,7 +19,9 @@ struct DefubarApp: App {
                                       store: LayoutStore(url: LayoutStore.defaultURL),
                                       windowStore: WindowStore(url: WindowStore.defaultURL),
                                       windowHistory: WindowHistoryStore(url: WindowHistoryStore.defaultURL),
-                                      windowSystem: AXWindowSystem())
+                                      windowSystem: AXWindowSystem(),
+                                      linkSystem: IOMFBLinkSystem(),
+                                      linkRules: LinkRuleStore(url: LinkRuleStore.defaultURL))
         _coordinator = StateObject(wrappedValue: coordinator)
         coordinator.start()
     }

@@ -53,11 +53,15 @@ public final class WindowStore {
 
     /// Stores an arrangement. An unchanged arrangement is not written back, so
     /// the capture poll only touches the disk when something actually moved.
-    /// Returns whether anything was written.
+    /// An empty arrangement is never stored: A capture taken while the Mac is
+    /// asleep or locked can see no windows, and storing it would wipe the
+    /// real arrangement while restoring it could never move anything anyway.
+    /// "Forget windows" is `delete`, not an empty save. Returns whether
+    /// anything was written.
     @discardableResult
     public func save(_ windows: [WindowSnapshot], forVariantID id: String,
                      at date: Date = Date()) -> Bool {
-        if file.layouts[id]?.windows == windows { return false }
+        if windows.isEmpty || file.layouts[id]?.windows == windows { return false }
         file.layouts[id] = WindowLayoutSnapshot(capturedAt: date, windows: windows)
         persist()
         return true

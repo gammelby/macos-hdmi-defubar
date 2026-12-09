@@ -88,15 +88,36 @@ issue was detected and fixed.
   borrowed from the layouts it appears in (preferring the layout sharing the
   most displays with the current set) and applied, while the arrangement is
   left to macOS. Nothing is saved until you arrange the combination once.
+- **Color signal.** macOS picks the color encoding of an HDMI or
+  DisplayPort link itself and sometimes picks one that blurs text: The
+  Samsung Odyssey G70B comes up as 8-bit YCbCr 4:4:4 Limited after reconnect
+  and wake, and its scaler fringes text red and blue. Each connected external
+  display gets a menubar toggle "Keep <display> on RGB Full", showing the
+  link's current mode. A marked display is checked at launch, after every
+  display change, on wake and every 30 seconds; when its link is not SDR RGB
+  Full Range it is switched to 8-bit RGB Full (10-bit if the display offers
+  no 8-bit one) at the same resolution and refresh rate, and a notification
+  says so. A link whose current mode cannot be identified is left alone. 10-bit RGB Full counts as
+  correct. A switch blanks the display for a moment, so it only happens when
+  needed, and at most 3 times per display in 10 minutes. Marks are stored by
+  hardware identity in `link-rules.json`. This uses the private
+  IOMobileFramebuffer digital-out-mode API, looked up at run time; if a
+  macOS update removes it, the menu says the control is unavailable.
+  `hdmi-defubar --link-status [--all]` prints each external link's mode
+  (and with `--all` every mode it offers). A new policy beyond RGB Full is
+  a case in `LinkPolicy` (`Sources/DefubarCore/LinkMode.swift`).
 - **Menubar UI.** Shows connected monitors, the last action taken and every
   saved layout by readable name ("MacBook + LG HDR 4K") for quick restore,
   with a checkmark on the connected set; a set with several resolution
   variants opens as a submenu listing them. Actions: Save current layout, save
   the current state as an extra variant, restore, remember or put back windows,
   pause/resume automatic handling and launch at login. A "Manage layouts"
-  window supplements the list with renaming (call one "Home desk", call its
-  variants "4K" and "1440p"), an arrangement thumbnail per variant, a
-  connected-now badge, how many windows are remembered and use/delete actions.
+  window opens on the window history of the displays plugged in now, at
+  their current resolution, always expanded. Below it come the details of
+  that layout and the same displays at other resolutions, with a way to
+  switch to one. Every other saved set sits in a collapsed section for renaming (call
+  one "Home desk", call its variants "4K" and "1440p") and deleting. Each
+  variant shows an arrangement thumbnail and how many windows are remembered.
 - **Storage.** Layouts live in `layouts.json` under
   `~/Library/Application Support/hdmi-defubar/`, written atomically. Remembered
   windows live beside them in `windows.json`, deliberately separate: They are
@@ -106,8 +127,13 @@ issue was detected and fixed.
 - **Window history.** `window-history.json` keeps the last 30 arrangements of
   each variant: One at most every 15 minutes, plus one just before a display
   change and one just before a restore. Manage layouts lists them under each
-  variant with the windows per display, so an arrangement that collapsed onto
-  fewer screens stands out, and Restore goes back to one. What is on screen is
+  variant with the windows per display (in a box that scrolls past about ten
+  entries), so an arrangement that collapsed onto
+  fewer screens stands out, and Restore goes back to one. Restore is offered
+  only for the current resolution of the connected displays, because the
+  saved positions belong to that geometry; history kept at another resolution
+  becomes restorable after switching to it. A capture that sees no windows at
+  all (asleep, locked) never replaces the remembered arrangement. What is on screen is
   added to the list first, so going back can be undone. "Forget windows" leaves
   the history alone; deleting a variant removes it.
 - **Logging.** All decisions (event classification, fingerprints, diffs, chosen
@@ -127,8 +153,14 @@ issue was detected and fixed.
 - The hardware fingerprint carries all identity weight: Two identical monitors
   that both lack an EDID serial cannot be told apart reliably.
 - Window memory needs the Accessibility permission, which macOS ties to the
-  app's code signature. `Scripts/make-app.sh` signs ad hoc, so the permission
-  is revoked every time you rebuild and has to be granted again.
+  app's code signature. `Scripts/make-app.sh` signs with the first "Apple
+  Development" identity in the keychain (override with `SIGN_IDENTITY`), so
+  the permission survives rebuilds. Without such an identity it signs ad hoc
+  and the permission is lost on every rebuild. Manage layouts then shows a
+  warning that window positions are not being saved. Its Grant access button
+  first removes the app's outdated Accessibility entry (`tccutil reset
+  Accessibility dk.ulrik.hdmi-defubar`, only while access is missing), since
+  macOS neither honors nor re-prompts over an entry for an older signature.
 - Full-screen and minimized windows are left alone, and some applications
   refuse to be moved or resized; the notification says how many did not budge.
 - If macOS restores the correct layout on its own, the app does nothing; it

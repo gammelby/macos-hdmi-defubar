@@ -47,6 +47,18 @@ final class WindowStoreTests: XCTestCase {
         XCTAssertTrue(store.save([snapshot(title: "Two")], forVariantID: "v1"))
     }
 
+    func testEmptyCaptureNeverReplacesARememberedArrangement() {
+        // A capture while the Mac is asleep, locked or between spaces can see
+        // no windows at all; that must not wipe the real arrangement.
+        let store = WindowStore(url: storeURL)
+        XCTAssertTrue(store.save([snapshot(title: "One")], forVariantID: "v1"))
+        XCTAssertFalse(store.save([], forVariantID: "v1"))
+        XCTAssertFalse(store.save([], forVariantID: "v2"))
+        XCTAssertEqual(WindowStore(url: storeURL).snapshot(forVariantID: "v1")?.windows,
+                       [snapshot(title: "One")])
+        XCTAssertNil(store.snapshot(forVariantID: "v2"))
+    }
+
     func testDeleteAndPrune() {
         let store = WindowStore(url: storeURL)
         store.save([snapshot(title: "One")], forVariantID: "v1")

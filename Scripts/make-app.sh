@@ -44,6 +44,19 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --sign - "$APP"
+# Sign with a real identity when there is one. macOS ties the Accessibility
+# permission to the code signature: An ad hoc signature changes with every
+# build, so each rebuild silently lost the permission and window positions
+# stopped being saved. A certificate-based signature keeps the same identity
+# across rebuilds. Override with SIGN_IDENTITY; "-" forces ad hoc.
+SIGN_IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)}"
+if [ -z "$SIGN_IDENTITY" ]; then
+    SIGN_IDENTITY="-"
+    echo "warning: No Apple Development identity found; signing ad hoc. Accessibility" >&2
+    echo "         access must be granted again after every rebuild." >&2
+fi
+codesign --force --sign "$SIGN_IDENTITY" "$APP"
+echo "Signed with: $SIGN_IDENTITY"
 echo "Built $APP"
 echo "Install with: cp -R \"$APP\" /Applications/"

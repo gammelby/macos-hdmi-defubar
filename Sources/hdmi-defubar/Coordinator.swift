@@ -26,8 +26,24 @@ final class Coordinator: ObservableObject {
         let layoutSet: LayoutSet
         let isConnected: Bool
         let variants: [VariantSummary]
+        /// For the connected set: The variant whose resolutions the displays
+        /// are at right now, preferring the active one on a tie. Nil when the
+        /// live resolutions match no saved variant, and for other sets.
+        let liveVariantID: String?
         var label: String { layoutSet.displayLabel }
         var activeVariant: VariantSummary? { variants.first { $0.isActive } }
+        var liveVariant: VariantSummary? { variants.first { $0.id == liveVariantID } }
+        /// History can be put back only when the live resolutions are the
+        /// active variant's: That is where windows are captured and restored.
+        var canRestoreHistory: Bool { liveVariantID != nil && liveVariantID == activeVariant?.id }
+    }
+
+    /// One connected external display as the color signal menu shows it.
+    struct LinkStatus: Identifiable, Equatable {
+        let id: String                // display match key
+        let name: String
+        let mode: String?             // nil when the link could not be read
+        let policy: LinkPolicy?
     }
 
     /// A restore notification held back until the window restore has run, so
@@ -37,12 +53,20 @@ final class Coordinator: ObservableObject {
         var body: String
     }
 
-    @Published var isPaused = false
+    @Published var isPaused = false {
+        didSet {
+            // Changes made while paused were never looked at; look now, so
+            // the current resolution gets learned and links get checked.
+            if oldValue && !isPaused { displaysSettled(sawAddOrRemove: false) }
+        }
+    }
     @Published var statusLines: [String] = []
     @Published var lastAction = "none yet"
     @Published var hasSavedLayoutForCurrentSet = false
     @Published var layoutSummaries: [LayoutSummary] = []
     @Published var notificationsDenied = false
+    @Published var linkStatuses: [LinkStatus] = []
+    @Published var linkControlAvailable = false
     @Published var windowPermissionGranted = false
     @Published var windowRestoreEnabled: Bool {
         didSet {
@@ -62,6 +86,21 @@ final class Coordinator: ObservableObject {
     private let windowStore: WindowStore
     private let windowHistory: WindowHistoryStore
     private let windowSystem: WindowSystem
+    private let linkSystem: DisplayLinkSystem
+    private let linkRules: LinkRuleStore
+    private let linkEnforcer: LinkEnforcer
+    /// Link reads and switches block for seconds while a switch is verified,
+    /// so they run here; everything else about them happens on main.
+    private let linkQueue = DispatchQueue(label: "dk.ulrik.hdmi-defubar.link")
+    private var linkGuard = LinkSwitchGuard()
+    private var linkCheckWork: DispatchWorkItem?
+    private var linkPollTimer: Timer?
+    private var linkCheckRunning = false
+    private var linkCheckPending = false
+    /// Problems already announced, per display, so a lasting one is said once.
+    private var linkProblemsAnnounced = Set<String>()
+    private var wakeObserver: NSObjectProtocol?
+    private let linkLog = Logger(subsystem: "dk.ulrik.hdmi-defubar", category: "link")
     private let notifier = Notifier()
     private let watcher = DisplayWatcher()
     private var learnWork: DispatchWorkItem?
@@ -69,6 +108,12 @@ final class Coordinator: ObservableObject {
     private var captureTimer: Timer?
     private var pendingNotice: PendingNotice?
     private var selfCausedUntil = Date.distantPast
+    /// Until when display events may come from a link color switch. Unlike
+    /// `selfCausedUntil` this only covers settles that leave the set of
+    /// connected displays as it was, so unplugging another monitor meanwhile
+    /// still gets its layout restored.
+    private var linkSwitchUntil = Date.distantPast
+    private var lastSettledSetKey: String?
     private var captureGate = CaptureGate(quietSeconds: Coordinator.captureQuietSeconds)
     /// The variant the last capture went to, which is the one a display change
     /// is about to disturb. By the time the change is reported the connected
@@ -88,14 +133,25 @@ final class Coordinator: ObservableObject {
     /// so a post-unplug pile-up cannot overwrite a good arrangement before the
     /// restore has run.
     private static let captureQuietSeconds: TimeInterval = 8.0
+    /// Display events arrive in bursts; the link is checked this long after
+    /// the last one.
+    private let linkCheckDelay: TimeInterval = 2.0
+    /// A link can fall back to a blurry mode without any display event, so
+    /// marked displays are also read this often. A read does not disturb the
+    /// display; only a wrong mode leads to a switch.
+    private let linkPollInterval: TimeInterval = 30.0
 
     init(system: DisplaySystem, store: LayoutStore, windowStore: WindowStore,
-         windowHistory: WindowHistoryStore, windowSystem: WindowSystem) {
+         windowHistory: WindowHistoryStore, windowSystem: WindowSystem,
+         linkSystem: DisplayLinkSystem, linkRules: LinkRuleStore) {
         self.system = system
         self.store = store
         self.windowStore = windowStore
         self.windowHistory = windowHistory
         self.windowSystem = windowSystem
+        self.linkSystem = linkSystem
+        self.linkRules = linkRules
+        self.linkEnforcer = LinkEnforcer(system: linkSystem)
         windowRestoreEnabled = UserDefaults.standard.bool(forKey: Self.windowRestoreDefaultsKey)
     }
 
@@ -113,6 +169,15 @@ final class Coordinator: ObservableObject {
             notifier.post(title: "Window history reset",
                           body: "The window history was unreadable and has been moved aside; starting fresh.")
         }
+        if linkRules.recoveredFromCorruption {
+            notifier.post(title: "Color signal settings reset",
+                          body: "The list of displays kept on RGB Full was unreadable and has been moved aside; mark them again from the menubar.")
+        }
+        linkControlAvailable = linkSystem.isAvailable
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleLinkCheck(reason: "wake")
+            }
         watcher.onEvent = { [weak self] flags in
             self?.displayEventReceived(flags: flags)
         }
@@ -124,6 +189,7 @@ final class Coordinator: ObservableObject {
         refreshNotificationStatus()
         refreshWindowPermission()
         startCaptureTimer()
+        startLinkPollTimer()
     }
 
     func refreshNotificationStatus() {
@@ -147,11 +213,245 @@ final class Coordinator: ObservableObject {
     /// Prompts for the Accessibility permission and opens the pane, since the
     /// prompt alone is easy to miss and cannot be re-shown.
     func requestWindowPermission() {
+        if !windowSystem.isPermitted {
+            clearStaleAccessibilityEntry()
+        }
         windowSystem.requestPermission()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
         refreshWindowPermission()
+    }
+
+    /// Removes this app's own entry from the Accessibility list.
+    ///
+    /// The entry names the code signature that was approved. After a rebuild
+    /// or re-signing it no longer matches: The switch can be on while the app
+    /// is refused, and macOS shows no prompt while the entry exists. Removing
+    /// it lets the prompt appear and the new entry match this build. Only
+    /// called while the app is not trusted, so a working grant is never lost.
+    private func clearStaleAccessibilityEntry() {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        process.arguments = ["reset", "Accessibility", bundleID]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            log.notice("cleared Accessibility entry: tccutil exit \(process.terminationStatus)")
+        } catch {
+            log.error("could not run tccutil: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    // MARK: - Link color mode
+
+    /// Marks or unmarks a display to be kept on a policy, and checks it right
+    /// away when marked.
+    func setLinkPolicy(_ policy: LinkPolicy?, forMatchKey key: String) {
+        linkRules.setPolicy(policy, forMatchKey: key)
+        linkStatuses = linkStatuses.map {
+            $0.id == key ? LinkStatus(id: $0.id, name: $0.name, mode: $0.mode, policy: policy) : $0
+        }
+        if policy != nil {
+            linkProblemsAnnounced = linkProblemsAnnounced.filter { !$0.hasSuffix("|\(key)") }
+            scheduleLinkCheck(reason: "marked", delay: 0.2)
+        }
+    }
+
+    /// Reads the link of every connected external display for the menu.
+    func refreshLinkStatuses() {
+        guard linkSystem.isAvailable, !linkCheckRunning else { return }
+        let displays = externalDisplays()
+        linkQueue.async { [weak self] in
+            guard let self else { return }
+            let modes = self.readModes(displays)
+            DispatchQueue.main.async { self.publishStatuses(displays, modes: modes) }
+        }
+    }
+
+    private func startLinkPollTimer() {
+        guard linkSystem.isAvailable else { return }
+        linkPollTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: linkPollInterval, repeats: true) { [weak self] _ in
+            let now = Date()
+            guard let self, !self.linkRules.rules.isEmpty, self.linkCheckWork == nil,
+                  now >= self.selfCausedUntil, now >= self.linkSwitchUntil else { return }
+            self.runLinkCheck(reason: "poll", quiet: true)
+        }
+        timer.tolerance = linkPollInterval / 4
+        linkPollTimer = timer
+    }
+
+    private func scheduleLinkCheck(reason: String, delay: TimeInterval? = nil) {
+        guard linkSystem.isAvailable, !isPaused else { return }
+        linkCheckWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.linkCheckWork = nil
+            self?.runLinkCheck(reason: reason)
+        }
+        linkCheckWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (delay ?? linkCheckDelay), execute: work)
+    }
+
+    private struct LinkJob {
+        let key: String
+        let name: String
+        let policy: LinkPolicy
+    }
+
+    private enum LinkResult {
+        case outcome(LinkOutcome)
+        /// Wrong mode, but this display used up its switches for now.
+        case throttled(current: LinkColorElement?)
+    }
+
+    /// Why a switch was not attempted, decided on main right before it.
+    private enum LinkRefusal {
+        case unmarkedOrPaused
+        case budgetSpent
+    }
+
+    /// - Parameter quiet: Leaves a check that finds everything correct out of
+    ///   the log, so the poll does not write a line every 30 seconds.
+    private func runLinkCheck(reason: String, quiet: Bool = false) {
+        guard !isPaused else { return }
+        if linkCheckRunning {
+            linkCheckPending = true
+            return
+        }
+        let displays = externalDisplays()
+        let jobs = displays.compactMap { display -> LinkJob? in
+            guard let policy = linkRules.policy(forMatchKey: display.key) else { return nil }
+            return LinkJob(key: display.key, name: display.name, policy: policy)
+        }
+        linkCheckRunning = true
+        if !quiet {
+            linkLog.notice("link check (\(reason, privacy: .public)): \(jobs.count) marked of \(displays.count) external")
+        }
+        linkQueue.async { [weak self] in
+            guard let self else { return }
+            var results: [(LinkJob, LinkResult)] = []
+            for job in jobs {
+                results.append((job, self.check(job)))
+            }
+            let modes = self.readModes(displays)
+            DispatchQueue.main.async {
+                self.linkCheckRunning = false
+                self.publishStatuses(displays, modes: modes)
+                for (job, result) in results {
+                    self.report(result, for: job, quiet: quiet)
+                }
+                if self.linkCheckPending {
+                    self.linkCheckPending = false
+                    self.scheduleLinkCheck(reason: "pending")
+                }
+            }
+        }
+    }
+
+    /// Runs on the link queue.
+    private func check(_ job: LinkJob) -> LinkResult {
+        var refusal: LinkRefusal?
+        let outcome = linkEnforcer.enforce(matchKey: job.key, policy: job.policy) {
+            // Decided on main right before every attempt, the retry
+            // included: The mark can have been removed, handling paused or
+            // the budget spent while the previous attempt was verified.
+            DispatchQueue.main.sync {
+                let now = Date()
+                guard !self.isPaused, self.linkRules.policy(forMatchKey: job.key) == job.policy else {
+                    refusal = .unmarkedOrPaused
+                    return false
+                }
+                guard self.linkGuard.allows(job.key, at: now) else {
+                    refusal = .budgetSpent
+                    return false
+                }
+                self.linkGuard.record(job.key, at: now)
+                // The re-negotiation is ours: Layout handling must not treat
+                // it as a change to restore or learn from.
+                let verifyTime = LinkEnforcer.verifyDelays.max() ?? 0
+                self.linkSwitchUntil = max(self.linkSwitchUntil,
+                                           now.addingTimeInterval(verifyTime + self.selfCausedSeconds))
+                return true
+            }
+        }
+        if case .skipped(let current) = outcome, refusal == .budgetSpent {
+            return .throttled(current: current)
+        }
+        return .outcome(outcome)
+    }
+
+    private func report(_ result: LinkResult, for job: LinkJob, quiet: Bool) {
+        func announceOnce(_ problem: String, title: String, body: String) {
+            let tag = "\(problem)|\(job.key)"
+            guard !linkProblemsAnnounced.contains(tag) else { return }
+            linkProblemsAnnounced.insert(tag)
+            notifier.post(title: title, body: body)
+        }
+        func clearProblems() {
+            linkProblemsAnnounced = linkProblemsAnnounced.filter { !$0.hasSuffix("|\(job.key)") }
+        }
+        let wanted = job.policy.title
+        switch result {
+        case .outcome(.alreadyCorrect(let mode)):
+            if !quiet { linkLog.notice("\(job.name, privacy: .public) already on \(mode.description, privacy: .public)") }
+            clearProblems()
+        case .outcome(.changed(let from, let to)):
+            linkLog.notice("\(job.name, privacy: .public) changed from \(from?.description ?? "unknown", privacy: .public) to \(to.description, privacy: .public)")
+            clearProblems()
+            // Its own events count as self-caused a little past the switch,
+            // as after a layout restore.
+            linkSwitchUntil = max(linkSwitchUntil, Date().addingTimeInterval(selfCausedSeconds))
+            lastAction = "Restored sharp text on \(job.name)"
+            let before = from.map { "macOS had switched it to \($0.description), which blurs text." }
+                ?? "macOS had switched it to a color mode that blurs text."
+            notifier.post(title: "\(job.name): Sharp text restored",
+                          body: "\(before) It is back on \(to.description).")
+        case .outcome(.failed(let current, let target)):
+            linkLog.error("\(job.name, privacy: .public) did not take \(target.description, privacy: .public)")
+            lastAction = "Could not fix the color signal of \(job.name)"
+            announceOnce("failed", title: "\(job.name): Color signal not fixed",
+                         body: "Switching to \(target.description) did not take; the link is still \(current?.description ?? "in an unknown mode"). It is tried again on the next display change.")
+        case .outcome(.noSuitableMode(let current)):
+            linkLog.error("\(job.name, privacy: .public) offers no \(wanted, privacy: .public) mode")
+            announceOnce("no-mode", title: "\(job.name): No \(wanted) mode",
+                         body: "At this resolution the display offers no \(wanted) mode, so the color signal was left on \(current?.description ?? "its current mode").")
+        case .outcome(.unreadable):
+            linkLog.error("\(job.name, privacy: .public): link unreadable or its current mode unknown; left alone")
+        case .outcome(.skipped):
+            linkLog.notice("\(job.name, privacy: .public): switch skipped, unmarked or paused meanwhile")
+        case .throttled(let current):
+            linkLog.error("\(job.name, privacy: .public): switch limit reached")
+            announceOnce("throttled", title: "\(job.name): macOS keeps reverting the color signal",
+                         body: "It went back to \(current?.description ?? "a blurry mode") \(LinkSwitchGuard.maxSwitches) times within \(Int(LinkSwitchGuard.window / 60)) minutes. Correcting it is paused for now so the screen does not keep blanking.")
+        }
+    }
+
+    private func externalDisplays() -> [(key: String, name: String)] {
+        system.currentSnapshot()
+            .filter { !$0.fingerprint.isBuiltin }
+            .map { (key: $0.fingerprint.matchKey, name: $0.name.isEmpty ? "Unnamed display" : $0.name) }
+    }
+
+    /// Runs on the link queue.
+    private func readModes(_ displays: [(key: String, name: String)]) -> [String: String] {
+        var modes: [String: String] = [:]
+        for display in displays {
+            modes[display.key] = linkSystem.state(forMatchKey: display.key)?.current?.description
+        }
+        return modes
+    }
+
+    /// On main, with the marks as they are now rather than when the read
+    /// started, so a toggle flipped meanwhile is not shown flipped back.
+    private func publishStatuses(_ displays: [(key: String, name: String)], modes: [String: String]) {
+        linkStatuses = displays.map { display in
+            LinkStatus(id: display.key, name: display.name, mode: modes[display.key],
+                       policy: linkRules.policy(forMatchKey: display.key))
+        }
     }
 
     // MARK: - Event handling
@@ -174,7 +474,11 @@ final class Coordinator: ObservableObject {
         let snapshot = system.currentSnapshot()
         let setKey = DisplayFingerprint.setKey(for: snapshot.map(\.fingerprint))
         let saved = store.activeLayout(forSetKey: setKey)
-        let selfCaused = Date() < selfCausedUntil
+        // A color switch keeps every display connected; a settle that saw a
+        // display come or go, or changed the set, is a real change.
+        let linkCaused = Date() < linkSwitchUntil && setKey == lastSettledSetKey && !sawAddOrRemove
+        let selfCaused = Date() < selfCausedUntil || linkCaused
+        lastSettledSetKey = setKey
         // Unknown set containing externals: borrow each display's known mode
         // from other layouts (applied, never saved). Built-in-only sets skip
         // this so the engine's automatic MacBook entry still happens.
@@ -196,6 +500,7 @@ final class Coordinator: ObservableObject {
             return
         }
         run(effects)
+        scheduleLinkCheck(reason: "displays settled")
     }
 
     private func run(_ effects: [EngineEffect]) {
@@ -329,7 +634,7 @@ final class Coordinator: ObservableObject {
     private func captureWindowsIfStable() {
         guard windowRestoreEnabled, !isPaused, windowSystem.isPermitted else { return }
         let now = Date()
-        guard captureGate.allows(at: now), now >= selfCausedUntil else {
+        guard captureGate.allows(at: now), now >= selfCausedUntil, now >= linkSwitchUntil else {
             log.notice("capture skipped: displays changed recently")
             return
         }
@@ -365,8 +670,10 @@ final class Coordinator: ObservableObject {
         return windows.count
     }
 
-    private func restoreWindows() -> WindowRestoreResult? {
-        guard windowRestoreEnabled, windowSystem.isPermitted else { return nil }
+    /// - Parameter explicit: The user asked for it (menu or history), which
+    ///   works even when automatic window memory is switched off.
+    private func restoreWindows(explicit: Bool = false) -> WindowRestoreResult? {
+        guard explicit || windowRestoreEnabled, windowSystem.isPermitted else { return nil }
         let snapshot = system.currentSnapshot()
         let setKey = DisplayFingerprint.setKey(for: snapshot.map(\.fingerprint))
         guard let variantID = store.set(forSetKey: setKey)?.activeVariant?.id,
@@ -475,7 +782,7 @@ final class Coordinator: ObservableObject {
             requestWindowPermission()
             return
         }
-        guard let result = restoreWindows() else {
+        guard let result = restoreWindows(explicit: true) else {
             lastAction = "Windows already in place"
             return
         }
@@ -496,13 +803,21 @@ final class Coordinator: ObservableObject {
             return
         }
         let snapshot = system.currentSnapshot()
+        // Rechecked here, not only in the panel: The resolutions may have
+        // changed since it was drawn, and the entry's positions belong to its
+        // variant's geometry.
         guard setKey == DisplayFingerprint.setKey(for: snapshot.map(\.fingerprint)),
-              store.set(forSetKey: setKey)?.activeVariant?.id == variantID,
+              let active = store.set(forSetKey: setKey)?.activeVariant, active.id == variantID,
+              active.layout.modeSignature == SavedLayout(from: snapshot).modeSignature,
               let entry = windowHistory.entries(forVariantID: variantID)
-                .first(where: { $0.id == entryID }) else { return }
+                .first(where: { $0.id == entryID }) else {
+            lastAction = "Not restored: The displays are not at that resolution"
+            refreshDerivedState()
+            return
+        }
         let live = WindowPlacement.capture(windowSystem.currentWindows(), displays: snapshot)
         windowHistory.recall(entry, forVariantID: variantID, replacing: live, in: windowStore)
-        if let result = restoreWindows() {
+        if let result = restoreWindows(explicit: true) {
             lastAction = "Put \(result.moved) \(result.moved == 1 ? "window" : "windows") back from history"
         } else {
             lastAction = "Windows already in place"
@@ -517,17 +832,19 @@ final class Coordinator: ObservableObject {
             "\(display.name): \(display.pointWidth)x\(display.pointHeight) @ \(Int(display.refresh.rounded())) Hz"
         }
         hasSavedLayoutForCurrentSet = hasSaved
-        rebuildSummaries(currentSetKey: DisplayFingerprint.setKey(for: snapshot.map(\.fingerprint)))
+        rebuildSummaries(snapshot: snapshot)
     }
 
     private func refreshDerivedState() {
         let snapshot = system.currentSnapshot()
         let setKey = DisplayFingerprint.setKey(for: snapshot.map(\.fingerprint))
         hasSavedLayoutForCurrentSet = store.set(forSetKey: setKey) != nil
-        rebuildSummaries(currentSetKey: setKey)
+        rebuildSummaries(snapshot: snapshot)
     }
 
-    private func rebuildSummaries(currentSetKey: String) {
+    private func rebuildSummaries(snapshot: [DisplaySnapshot]) {
+        let currentSetKey = DisplayFingerprint.setKey(for: snapshot.map(\.fingerprint))
+        let liveSignature = SavedLayout(from: snapshot).modeSignature
         layoutSummaries = store.allSets()
             .map { setKey, set in
                 let variants = set.variants.map { variant in
@@ -538,8 +855,12 @@ final class Coordinator: ObservableObject {
                                           windowsCapturedAt: windows?.capturedAt,
                                           history: windowHistory.entries(forVariantID: variant.id))
                 }
-                return LayoutSummary(id: setKey, layoutSet: set,
-                                     isConnected: setKey == currentSetKey, variants: variants)
+                let isConnected = setKey == currentSetKey
+                let matching = isConnected
+                    ? set.variants.filter { $0.layout.modeSignature == liveSignature } : []
+                let live = matching.first { $0.id == set.activeVariantID } ?? matching.first
+                return LayoutSummary(id: setKey, layoutSet: set, isConnected: isConnected,
+                                     variants: variants, liveVariantID: live?.id)
             }
             .sorted {
                 if $0.isConnected != $1.isConnected { return $0.isConnected }

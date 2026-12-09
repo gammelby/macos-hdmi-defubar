@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import DefubarCore
 
 struct MenuView: View {
     @ObservedObject var coordinator: Coordinator
@@ -18,6 +19,7 @@ struct MenuView: View {
             .onAppear {
                 coordinator.refreshNotificationStatus()
                 coordinator.refreshWindowPermission()
+                coordinator.refreshLinkStatuses()
             }
         if coordinator.notificationsDenied {
             Button("Allow notifications...") { coordinator.openNotificationSettings() }
@@ -73,6 +75,20 @@ struct MenuView: View {
         Button("Put windows back") { coordinator.restoreWindowsNow() }
             .disabled(!windowActionsUsable)
         Divider()
+        Section("Color signal") {
+            if !coordinator.linkControlAvailable {
+                Text("Color signal control is unavailable on this macOS")
+            } else if coordinator.linkStatuses.isEmpty {
+                Text("No external display connected")
+            } else {
+                ForEach(coordinator.linkStatuses) { status in
+                    Toggle(linkLabel(status), isOn: Binding(
+                        get: { status.policy == .rgbFull },
+                        set: { coordinator.setLinkPolicy($0 ? .rgbFull : nil, forMatchKey: status.id) }))
+                }
+            }
+        }
+        Divider()
         Toggle("Pause automatic handling", isOn: $coordinator.isPaused)
         Toggle("Launch at login", isOn: Binding(
             get: { launchAtLogin },
@@ -83,5 +99,11 @@ struct MenuView: View {
             .disabled(!LoginItem.isAvailable)
         Divider()
         Button("Quit HDMI Defubar") { NSApp.terminate(nil) }
+    }
+
+    /// "Keep Odyssey G70B on RGB Full (now 8-bit YCbCr 4:4:4 Limited)": The
+    /// action, and what the link is on right now.
+    private func linkLabel(_ status: Coordinator.LinkStatus) -> String {
+        "Keep \(status.name) on \(LinkPolicy.rgbFull.title) (now \(status.mode ?? "unreadable"))"
     }
 }
