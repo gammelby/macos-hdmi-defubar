@@ -88,6 +88,23 @@ issue was detected and fixed.
   borrowed from the layouts it appears in (preferring the layout sharing the
   most displays with the current set) and applied, while the arrangement is
   left to macOS. Nothing is saved until you arrange the combination once.
+- **Color signal.** macOS picks the color encoding of an HDMI or
+  DisplayPort link itself and sometimes picks one that blurs text: The
+  Samsung Odyssey G70B comes up as 8-bit YCbCr 4:4:4 Limited after reconnect
+  and wake, and its scaler fringes text red and blue. Each connected external
+  display gets a menubar toggle "Keep <display> on RGB Full", showing the
+  link's current mode. A marked display is checked at launch, after every
+  display change, on wake and every 30 seconds; when its link is not SDR RGB
+  Full Range it is switched to 8-bit RGB Full at the same resolution and
+  refresh rate, and a notification says so. 10-bit RGB Full counts as
+  correct. A switch blanks the display for a moment, so it only happens when
+  needed, and at most 3 times per display in 10 minutes. Marks are stored by
+  hardware identity in `link-rules.json`. This uses the private
+  IOMobileFramebuffer digital-out-mode API, looked up at run time; if a
+  macOS update removes it, the menu says the control is unavailable.
+  `hdmi-defubar --link-status [--all]` prints each external link's mode
+  (and with `--all` every mode it offers). A new policy beyond RGB Full is
+  a case in `LinkPolicy` (`Sources/DefubarCore/LinkMode.swift`).
 - **Menubar UI.** Shows connected monitors, the last action taken and every
   saved layout by readable name ("MacBook + LG HDR 4K") for quick restore,
   with a checkmark on the connected set; a set with several resolution

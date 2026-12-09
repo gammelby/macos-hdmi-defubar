@@ -30,6 +30,14 @@ final class Coordinator: ObservableObject {
         var activeVariant: VariantSummary? { variants.first { $0.isActive } }
     }
 
+    /// One connected external display as the color signal menu shows it.
+    struct LinkStatus: Identifiable, Equatable {
+        let id: String                // display match key
+        let name: String
+        let mode: String?             // nil when the link could not be read
+        let policy: LinkPolicy?
+    }
+
     /// A restore notification held back until the window restore has run, so
     /// one reconnect produces one notification.
     private struct PendingNotice {
@@ -43,6 +51,8 @@ final class Coordinator: ObservableObject {
     @Published var hasSavedLayoutForCurrentSet = false
     @Published var layoutSummaries: [LayoutSummary] = []
     @Published var notificationsDenied = false
+    @Published var linkStatuses: [LinkStatus] = []
+    @Published var linkControlAvailable = false
     @Published var windowPermissionGranted = false
     @Published var windowRestoreEnabled: Bool {
         didSet {
@@ -62,6 +72,21 @@ final class Coordinator: ObservableObject {
     private let windowStore: WindowStore
     private let windowHistory: WindowHistoryStore
     private let windowSystem: WindowSystem
+    private let linkSystem: DisplayLinkSystem
+    private let linkRules: LinkRuleStore
+    private let linkEnforcer: LinkEnforcer
+    /// Link reads and switches block for seconds while a switch is verified,
+    /// so they run here; everything else about them happens on main.
+    private let linkQueue = DispatchQueue(label: "dk.ulrik.hdmi-defubar.link")
+    private var linkGuard = LinkSwitchGuard()
+    private var linkCheckWork: DispatchWorkItem?
+    private var linkPollTimer: Timer?
+    private var linkCheckRunning = false
+    private var linkCheckPending = false
+    /// Problems already announced, per display, so a lasting one is said once.
+    private var linkProblemsAnnounced = Set<String>()
+    private var wakeObserver: NSObjectProtocol?
+    private let linkLog = Logger(subsystem: "dk.ulrik.hdmi-defubar", category: "link")
     private let notifier = Notifier()
     private let watcher = DisplayWatcher()
     private var learnWork: DispatchWorkItem?
@@ -88,14 +113,25 @@ final class Coordinator: ObservableObject {
     /// so a post-unplug pile-up cannot overwrite a good arrangement before the
     /// restore has run.
     private static let captureQuietSeconds: TimeInterval = 8.0
+    /// Display events arrive in bursts; the link is checked this long after
+    /// the last one.
+    private let linkCheckDelay: TimeInterval = 2.0
+    /// A link can fall back to a blurry mode without any display event, so
+    /// marked displays are also read this often. A read does not disturb the
+    /// display; only a wrong mode leads to a switch.
+    private let linkPollInterval: TimeInterval = 30.0
 
     init(system: DisplaySystem, store: LayoutStore, windowStore: WindowStore,
-         windowHistory: WindowHistoryStore, windowSystem: WindowSystem) {
+         windowHistory: WindowHistoryStore, windowSystem: WindowSystem,
+         linkSystem: DisplayLinkSystem, linkRules: LinkRuleStore) {
         self.system = system
         self.store = store
         self.windowStore = windowStore
         self.windowHistory = windowHistory
         self.windowSystem = windowSystem
+        self.linkSystem = linkSystem
+        self.linkRules = linkRules
+        self.linkEnforcer = LinkEnforcer(system: linkSystem)
         windowRestoreEnabled = UserDefaults.standard.bool(forKey: Self.windowRestoreDefaultsKey)
     }
 
@@ -113,6 +149,15 @@ final class Coordinator: ObservableObject {
             notifier.post(title: "Window history reset",
                           body: "The window history was unreadable and has been moved aside; starting fresh.")
         }
+        if linkRules.recoveredFromCorruption {
+            notifier.post(title: "Color signal settings reset",
+                          body: "The list of displays kept on RGB Full was unreadable and has been moved aside; mark them again from the menubar.")
+        }
+        linkControlAvailable = linkSystem.isAvailable
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleLinkCheck(reason: "wake")
+            }
         watcher.onEvent = { [weak self] flags in
             self?.displayEventReceived(flags: flags)
         }
@@ -124,6 +169,7 @@ final class Coordinator: ObservableObject {
         refreshNotificationStatus()
         refreshWindowPermission()
         startCaptureTimer()
+        startLinkPollTimer()
     }
 
     func refreshNotificationStatus() {
@@ -180,6 +226,196 @@ final class Coordinator: ObservableObject {
         }
     }
 
+    // MARK: - Link color mode
+
+    /// Marks or unmarks a display to be kept on a policy, and checks it right
+    /// away when marked.
+    func setLinkPolicy(_ policy: LinkPolicy?, forMatchKey key: String) {
+        linkRules.setPolicy(policy, forMatchKey: key)
+        linkStatuses = linkStatuses.map {
+            $0.id == key ? LinkStatus(id: $0.id, name: $0.name, mode: $0.mode, policy: policy) : $0
+        }
+        if policy != nil {
+            linkProblemsAnnounced = linkProblemsAnnounced.filter { !$0.hasSuffix("|\(key)") }
+            scheduleLinkCheck(reason: "marked", delay: 0.2)
+        }
+    }
+
+    /// Reads the link of every connected external display for the menu.
+    func refreshLinkStatuses() {
+        guard linkSystem.isAvailable, !linkCheckRunning else { return }
+        let displays = externalDisplays()
+        let rules = linkRules.rules
+        linkQueue.async { [weak self] in
+            guard let self else { return }
+            let statuses = self.readStatuses(displays, rules: rules)
+            DispatchQueue.main.async { self.linkStatuses = statuses }
+        }
+    }
+
+    private func startLinkPollTimer() {
+        guard linkSystem.isAvailable else { return }
+        linkPollTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: linkPollInterval, repeats: true) { [weak self] _ in
+            guard let self, !self.linkRules.rules.isEmpty, self.linkCheckWork == nil,
+                  Date() >= self.selfCausedUntil else { return }
+            self.runLinkCheck(reason: "poll", quiet: true)
+        }
+        timer.tolerance = linkPollInterval / 4
+        linkPollTimer = timer
+    }
+
+    private func scheduleLinkCheck(reason: String, delay: TimeInterval? = nil) {
+        guard linkSystem.isAvailable, !isPaused else { return }
+        linkCheckWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.linkCheckWork = nil
+            self?.runLinkCheck(reason: reason)
+        }
+        linkCheckWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (delay ?? linkCheckDelay), execute: work)
+    }
+
+    private struct LinkJob {
+        let key: String
+        let name: String
+        let policy: LinkPolicy
+        let maySwitch: Bool
+    }
+
+    private enum LinkResult {
+        case outcome(LinkOutcome)
+        /// Wrong mode, but this display used up its switches for now.
+        case throttled(current: LinkColorElement?)
+    }
+
+    /// - Parameter quiet: Leaves a check that finds everything correct out of
+    ///   the log, so the poll does not write a line every 30 seconds.
+    private func runLinkCheck(reason: String, quiet: Bool = false) {
+        guard !isPaused else { return }
+        if linkCheckRunning {
+            linkCheckPending = true
+            return
+        }
+        let displays = externalDisplays()
+        let now = Date()
+        let jobs = displays.compactMap { display -> LinkJob? in
+            guard let policy = linkRules.policy(forMatchKey: display.key) else { return nil }
+            return LinkJob(key: display.key, name: display.name, policy: policy,
+                           maySwitch: linkGuard.allows(display.key, at: now))
+        }
+        let rules = linkRules.rules
+        linkCheckRunning = true
+        if !quiet {
+            linkLog.notice("link check (\(reason, privacy: .public)): \(jobs.count) marked of \(displays.count) external")
+        }
+        linkQueue.async { [weak self] in
+            guard let self else { return }
+            var results: [(LinkJob, LinkResult)] = []
+            for job in jobs {
+                results.append((job, self.check(job)))
+            }
+            let statuses = self.readStatuses(displays, rules: rules)
+            DispatchQueue.main.async {
+                self.linkCheckRunning = false
+                self.linkStatuses = statuses
+                for (job, result) in results {
+                    self.report(result, for: job, quiet: quiet)
+                }
+                if self.linkCheckPending {
+                    self.linkCheckPending = false
+                    self.scheduleLinkCheck(reason: "pending")
+                }
+            }
+        }
+    }
+
+    /// Runs on the link queue.
+    private func check(_ job: LinkJob) -> LinkResult {
+        guard job.maySwitch else {
+            guard let state = linkSystem.state(forMatchKey: job.key) else {
+                return .outcome(.unreadable)
+            }
+            switch LinkDecision.decide(current: state.current, supported: state.supported,
+                                       policy: job.policy) {
+            case .switchTo: return .throttled(current: state.current)
+            case .alreadyCorrect: return .outcome(state.current.map { .alreadyCorrect($0) } ?? .unreadable)
+            case .noSuitableMode: return .outcome(.noSuitableMode(current: state.current))
+            }
+        }
+        let outcome = linkEnforcer.enforce(matchKey: job.key, policy: job.policy) {
+            // The re-negotiation is ours: Layout handling must not treat it
+            // as a change to restore or learn from.
+            DispatchQueue.main.sync {
+                let verifyTime = LinkEnforcer.verifyDelays.reduce(0, +)
+                self.selfCausedUntil = max(self.selfCausedUntil,
+                                           Date().addingTimeInterval(verifyTime + self.selfCausedSeconds))
+                self.linkGuard.record(job.key, at: Date())
+            }
+        }
+        return .outcome(outcome)
+    }
+
+    private func report(_ result: LinkResult, for job: LinkJob, quiet: Bool) {
+        func announceOnce(_ problem: String, title: String, body: String) {
+            let tag = "\(problem)|\(job.key)"
+            guard !linkProblemsAnnounced.contains(tag) else { return }
+            linkProblemsAnnounced.insert(tag)
+            notifier.post(title: title, body: body)
+        }
+        func clearProblems() {
+            linkProblemsAnnounced = linkProblemsAnnounced.filter { !$0.hasSuffix("|\(job.key)") }
+        }
+        let wanted = job.policy.title
+        switch result {
+        case .outcome(.alreadyCorrect(let mode)):
+            if !quiet { linkLog.notice("\(job.name, privacy: .public) already on \(mode.description, privacy: .public)") }
+            clearProblems()
+        case .outcome(.changed(let from, let to)):
+            linkLog.notice("\(job.name, privacy: .public) changed from \(from?.description ?? "unknown", privacy: .public) to \(to.description, privacy: .public)")
+            clearProblems()
+            // Its own events were suppressed as self-caused; keep that up a
+            // little past the switch, as after a layout restore.
+            selfCausedUntil = max(selfCausedUntil, Date().addingTimeInterval(selfCausedSeconds))
+            lastAction = "Restored sharp text on \(job.name)"
+            let before = from.map { "macOS had switched it to \($0.description), which blurs text." }
+                ?? "macOS had switched it to a color mode that blurs text."
+            notifier.post(title: "\(job.name): Sharp text restored",
+                          body: "\(before) It is back on \(to.description).")
+        case .outcome(.failed(let current, let target)):
+            linkLog.error("\(job.name, privacy: .public) did not take \(target.description, privacy: .public)")
+            lastAction = "Could not fix the color signal of \(job.name)"
+            announceOnce("failed", title: "\(job.name): Color signal not fixed",
+                         body: "Switching to \(target.description) did not take; the link is still \(current?.description ?? "in an unknown mode"). It is tried again on the next display change.")
+        case .outcome(.noSuitableMode(let current)):
+            linkLog.error("\(job.name, privacy: .public) offers no \(wanted, privacy: .public) mode")
+            announceOnce("no-mode", title: "\(job.name): No \(wanted) mode",
+                         body: "At this resolution the display offers no \(wanted) mode, so the color signal was left on \(current?.description ?? "its current mode").")
+        case .outcome(.unreadable):
+            linkLog.error("\(job.name, privacy: .public): link unreadable")
+        case .throttled(let current):
+            linkLog.error("\(job.name, privacy: .public): switch limit reached")
+            announceOnce("throttled", title: "\(job.name): macOS keeps reverting the color signal",
+                         body: "It went back to \(current?.description ?? "a blurry mode") \(LinkSwitchGuard.maxSwitches) times within \(Int(LinkSwitchGuard.window / 60)) minutes. Correcting it is paused for now so the screen does not keep blanking.")
+        }
+    }
+
+    private func externalDisplays() -> [(key: String, name: String)] {
+        system.currentSnapshot()
+            .filter { !$0.fingerprint.isBuiltin }
+            .map { (key: $0.fingerprint.matchKey, name: $0.name.isEmpty ? "Unnamed display" : $0.name) }
+    }
+
+    /// Runs on the link queue.
+    private func readStatuses(_ displays: [(key: String, name: String)],
+                              rules: [String: LinkPolicy]) -> [LinkStatus] {
+        displays.map { display in
+            LinkStatus(id: display.key, name: display.name,
+                       mode: linkSystem.state(forMatchKey: display.key)?.current?.description,
+                       policy: rules[display.key])
+        }
+    }
+
     // MARK: - Event handling
 
     private func displayEventReceived(flags: CGDisplayChangeSummaryFlags) {
@@ -222,6 +458,7 @@ final class Coordinator: ObservableObject {
             return
         }
         run(effects)
+        scheduleLinkCheck(reason: "displays settled")
     }
 
     private func run(_ effects: [EngineEffect]) {
