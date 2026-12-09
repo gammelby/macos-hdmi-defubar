@@ -4,10 +4,16 @@
 
 # HDMI Defubar
 
-A macOS menubar app that fixes the "my Mac forgot my monitor layout again" problem
-for external displays, typically those connected over HDMI.
+A macOS menubar app that fixes two annoyances with external displays, typically
+those connected over HDMI:
 
-## The problem
+- **"My Mac forgot my monitor layout again."** It restores resolution,
+  arrangement and window positions when a monitor reconnects.
+- **"Text on my monitor suddenly looks blurry with colored fringes."** It keeps
+  the monitor's color signal on RGB Full, switching it back whenever macOS
+  falls back to YCbCr. See [Sharp text](#sharp-text-keeping-the-color-signal-on-rgb-full).
+
+## Forgotten layouts: The problem
 
 macOS remembers display configurations (resolution, scaling, refresh rate and
 arrangement) keyed by a display UUID derived from the monitor's EDID. Some
@@ -22,7 +28,7 @@ The tell: `~/Library/Preferences/ByHost/com.apple.windowserver.displays.*.plist`
 accumulates hundreds of stored configs referencing display UUIDs that each
 appear only once or twice.
 
-## The workaround
+## Forgotten layouts: The workaround
 
 Even when the UUID churns, CoreGraphics still reports a stable hardware identity
 for the monitor: Vendor number and (usually) serial number, with the model
@@ -44,6 +50,64 @@ the UUID:
 
 The result: Everything just looks normal, plus a notification telling you the
 issue was detected and fixed.
+
+## Sharp text: Keeping the color signal on RGB Full
+
+### The problem
+
+macOS decides by itself how colors travel over an HDMI or DisplayPort link,
+and sometimes picks a format that makes text look bad. The Samsung Odyssey
+G70B is a known case: After reconnecting or waking it often comes up as
+**8-bit YCbCr 4:4:4 Limited**, and the monitor then draws red and blue fringes
+around text. Switching the link back to **RGB Full** fixes it, until macOS
+reverts it again.
+
+### Turning it on
+
+The menubar has a **Color signal** section with one entry per connected
+external display, showing what its link is on right now:
+
+    Keep Odyssey G70B on RGB Full (now 8-bit YCbCr 4:4:4 Limited)
+
+Tick it once. From then on the app keeps that display on RGB Full. Any other
+monitor is marked the same way; nothing is built in for a particular model.
+
+### What it does
+
+A marked display is checked:
+
+- when the app starts,
+- after every display change (plugging in, unplugging, rearranging),
+- after the Mac wakes,
+- every 30 seconds, because macOS can revert the link without any display
+  change.
+
+If the link is not RGB Full, the app switches it to 8-bit RGB Full (10-bit if
+the display offers no 8-bit mode). Resolution and refresh rate stay as they
+are. A notification then says what happened, for example:
+
+> **Odyssey G70B: Sharp text restored.** macOS had switched it to 8-bit YCbCr
+> 4:4:4 Limited, which blurs text. It is back on 8-bit RGB Full.
+
+A link that is already right is left alone; 10-bit RGB Full also counts as
+right.
+
+### Good to know
+
+- **The display blanks for a moment** when its link is switched. That is why
+  the app switches only when needed.
+- **At most 3 switches per display in 10 minutes.** If macOS keeps reverting
+  faster than that, the app stops and tells you, instead of blanking the
+  screen over and over.
+- **It uses a private macOS interface** (IOMobileFramebuffer). A macOS update
+  can remove it; the menu then says color signal control is unavailable and
+  the rest of the app keeps working.
+- **Checking from the terminal:** `hdmi-defubar --link-status` prints each
+  external display's current mode; add `--all` to list every mode it offers.
+- **Where the marks live:** `link-rules.json` beside the layouts, keyed by the
+  monitor's hardware identity, so a mark follows the monitor to any port.
+- **Adding another kind of correction** (another color format, say) is a new
+  case in `LinkPolicy` in `Sources/DefubarCore/LinkMode.swift`.
 
 ## How it works
 
@@ -88,24 +152,8 @@ issue was detected and fixed.
   borrowed from the layouts it appears in (preferring the layout sharing the
   most displays with the current set) and applied, while the arrangement is
   left to macOS. Nothing is saved until you arrange the combination once.
-- **Color signal.** macOS picks the color encoding of an HDMI or
-  DisplayPort link itself and sometimes picks one that blurs text: The
-  Samsung Odyssey G70B comes up as 8-bit YCbCr 4:4:4 Limited after reconnect
-  and wake, and its scaler fringes text red and blue. Each connected external
-  display gets a menubar toggle "Keep <display> on RGB Full", showing the
-  link's current mode. A marked display is checked at launch, after every
-  display change, on wake and every 30 seconds; when its link is not SDR RGB
-  Full Range it is switched to 8-bit RGB Full (10-bit if the display offers
-  no 8-bit one) at the same resolution and refresh rate, and a notification
-  says so. A link whose current mode cannot be identified is left alone. 10-bit RGB Full counts as
-  correct. A switch blanks the display for a moment, so it only happens when
-  needed, and at most 3 times per display in 10 minutes. Marks are stored by
-  hardware identity in `link-rules.json`. This uses the private
-  IOMobileFramebuffer digital-out-mode API, looked up at run time; if a
-  macOS update removes it, the menu says the control is unavailable.
-  `hdmi-defubar --link-status [--all]` prints each external link's mode
-  (and with `--all` every mode it offers). A new policy beyond RGB Full is
-  a case in `LinkPolicy` (`Sources/DefubarCore/LinkMode.swift`).
+- **Color signal.** Kept on RGB Full for the displays you mark; see
+  [Sharp text](#sharp-text-keeping-the-color-signal-on-rgb-full).
 - **Menubar UI.** Shows connected monitors, the last action taken and every
   saved layout by readable name ("MacBook + LG HDR 4K") for quick restore,
   with a checkmark on the connected set; a set with several resolution
